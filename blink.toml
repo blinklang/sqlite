@@ -1,0 +1,7 @@
+[package]
+name = "sqlite"
+version = "0.1.0"
+
+[native-dependencies]
+sqlite3 = { type = "vendored", path = "vendor/sqlite3.c", headers = ["sqlite3.h"] }
+sqlite_shim = { type = "vendored", path = "vendor/sqlite_shim.c", headers = ["sqlite_shim.h"] }

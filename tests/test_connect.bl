@@ -1,0 +1,159 @@
+// sqlite.connect opens a database, and the with of the Connection installs a DB handler for
+// its body and closes the database when the body exits.
+
+import std.args
+import std.db.{DB}
+import std.db_error.{DBError, db_error_display}
+import sqlite
+
+fn scratch_db(tag: Str) -> Str ! Env.Read {
+    "/tmp/blink_sqlite_connect_{env.pid()}_{tag}.db"
+}
+
+fn count_rows(path: Str) -> Result[Int, DBError] ! FS, Time, Rand {
+    with sqlite.connect(path)? {
+        db.exec("CREATE TABLE t (v INT)")?
+        db.exec("INSERT INTO t VALUES (1)")?
+        db.exec("INSERT INTO t VALUES (2)")?
+        let rows = db.query("SELECT v FROM t")?
+        Ok(rows.len())
+    }
+}
+
+test "the with of a connection installs DB for its body" {
+    with sqlite.connect(":memory:")? {
+        db.exec("CREATE TABLE t (v INT)")?
+        db.exec("INSERT INTO t VALUES (42)")?
+        let rows = db.query("SELECT v FROM t")?
+        assert_eq(rows.len(), 1)
+        assert_eq(rows.get(0).unwrap().get_int("v").unwrap(), 42)
+    }
+    assert_eq(count_rows(":memory:").unwrap(), 2)
+}
+
+test "connect reports a path it cannot open as ConnectionError" {
+    match sqlite.connect("/nonexistent-blink-dir/sub/x.db") {
+        Err(DBError.ConnectionError(msg)) => assert_eq(msg, "cannot open database at /nonexistent-blink-dir/sub/x.db")
+        Err(e) => assert_eq(db_error_display(e), "connection_error")
+        Ok(_) => assert(false, "a path in a missing dir opened")
+    }
+    assert(count_rows("/nonexistent-blink-dir/sub/x.db").is_err())
+}
+
+test "exec runs a PRAGMA and query reads its row" {
+    with sqlite.connect(":memory:")? {
+        db.exec("PRAGMA busy_timeout=5000")?
+        let rows = db.query("PRAGMA busy_timeout")?
+        assert_eq(rows.len(), 1)
+        assert_eq(rows.get(0).unwrap().get_int("timeout").unwrap(), 5000)
+    }
+}
+
+test "query_one gives the first row, or None when no row matches" {
+    with sqlite.connect(":memory:")? {
+        db.exec("CREATE TABLE items (name TEXT, price INT)")?
+        db.exec("INSERT INTO items VALUES ('Widget', 99)")?
+        let item = db.query_one("SELECT price FROM items WHERE name = 'Widget'")?.unwrap()
+        assert_eq(item.get_int("price").unwrap(), 99)
+        assert(db.query_one("SELECT price FROM items WHERE name = 'Gadget'")?.is_none())
+    }
+}
+
+test "execute gives the rowid of the row it inserted" {
+    with sqlite.connect(":memory:")? {
+        db.exec("CREATE TABLE t (v INT)")?
+        assert_eq(db.execute("INSERT INTO t VALUES (10)")?, 1)
+        assert_eq(db.execute("INSERT INTO t VALUES (20)")?, 2)
+    }
+}
+
+test "a SQL error comes back as an Err with the message of sqlite" {
+    with sqlite.connect(":memory:")? {
+        match db.exec("not sql") {
+            Err(DBError.ExecError(msg)) => assert(msg.contains("syntax error"), msg)
+            _ => assert(false, "bad SQL ran")
+        }
+        match db.query("SELECT x FROM missing") {
+            Err(DBError.ExecError(msg)) => assert(msg.contains("no such table"), msg)
+            _ => assert(false, "a query of a missing table ran")
+        }
+    }
+}
+
+test "the database a with closes keeps its rows for the next connect" {
+    let path = scratch_db("reopen")
+    let _ = fs.delete(path)
+    with sqlite.connect(path)? {
+        db.exec("CREATE TABLE t (v INT)")?
+        db.exec("INSERT INTO t VALUES (1)")?
+    }
+    with sqlite.connect(path)? {
+        let rows = db.query("SELECT v FROM t")?
+        assert_eq(rows.len(), 1)
+        assert_eq(rows.get(0).unwrap().get_int("v").unwrap(), 1)
+    }
+    fs.delete(path)?
+}
+
+test "begin and rollback undo the writes between them, begin and commit keep them" {
+    with sqlite.connect(":memory:")? {
+        db.exec("CREATE TABLE t (v INT)")?
+        db.begin()?
+        db.exec("INSERT INTO t VALUES (1)")?
+        db.rollback()?
+        assert_eq(db.query("SELECT v FROM t")?.len(), 0)
+        db.begin()?
+        db.exec("INSERT INTO t VALUES (2)")?
+        db.commit()?
+        assert_eq(db.query("SELECT v FROM t")?.len(), 1)
+    }
+}
+
+// Templates with no parameter once read their parts as the wrong type once std.args was
+// imported first.
+test "a template with no parameter runs after an import of std.args" {
+    let _ = args.argparser_new("t", "")
+    with sqlite.connect(":memory:")? {
+        db.exec("CREATE TABLE t (v INT)")?
+        db.exec("INSERT INTO t VALUES (42)")?
+        assert_eq(db.query("SELECT v FROM t")?.len(), 1)
+    }
+}
+
+fn name_via_query_one(id: Str) -> Str ! DB.Read {
+    match db.query_one("SELECT p.name FROM projects p JOIN tasks t ON t.project_id = p.id WHERE t.id = {id}").unwrap() {
+        Some(r) => r.get_at(0) ?? ""
+        None => ""
+    }
+}
+
+test "a query_one row stays whole across a second query_one" {
+    with sqlite.connect(":memory:")? {
+        db.exec("CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT)")?
+        db.exec("CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, closed_at TEXT, project_id TEXT)")?
+        db.exec("INSERT INTO projects (id, name) VALUES ('p1', 'demo')")?
+        db.exec("INSERT INTO tasks (id, title, project_id) VALUES ('jt', 'Joined', 'p1')")?
+        let id = "jt"
+        let detail = db.query_one("SELECT id, title, closed_at FROM tasks WHERE id = {id}")?.unwrap()
+        let title = detail.get_at(1) ?? ""
+        let closed_at = detail.get_at(2) ?? ""
+        let project = name_via_query_one(id)
+        assert_eq(title, "Joined")
+        assert_eq(closed_at, "")
+        assert_eq(project, "demo")
+    }
+}
+
+test "a template with several parameters binds each one in order" {
+    with sqlite.connect(":memory:")? {
+        db.exec("CREATE TABLE t (id INTEGER, name TEXT)")?
+        db.exec("INSERT INTO t VALUES (5, 'a')")?
+        db.exec("INSERT INTO t VALUES (50, 'b')")?
+        db.exec("INSERT INTO t VALUES (500, 'c')")?
+        let lo = 10
+        let hi = 100
+        let rows = db.query("SELECT name FROM t WHERE id > {lo} AND id < {hi}")?
+        assert_eq(rows.len(), 1)
+        assert_eq(rows.get(0).unwrap().get("name").unwrap(), "b")
+    }
+}

@@ -1,0 +1,498 @@
+// Every Stmt method is a DB operation that the handler of a connection runs
+// (sections/04_effects.md §4.4.10). A connection answers only the Stmt values it made, and
+// gives a defined Err, never a freed sqlite3_stmt, for a token it did not make, a finalized
+// token, or any call after it closed. Its exit finalizes each Stmt still open, then closes
+// the database once, on every exit path but an uncaught panic.
+
+import std.db
+import std.db_error.{DBError}
+import std.db_row.{Row}
+import std.db_stmt.{Stmt, STEP_ROW, STEP_DONE}
+import sqlite
+
+fn is_owner_err[T](r: Result[T, DBError]) -> Bool {
+    match r {
+        Err(DBError.ExecError(msg)) => msg == "statement belongs to another connection"
+        _ => false
+    }
+}
+
+fn is_closed_err[T](r: Result[T, DBError]) -> Bool {
+    match r {
+        Err(DBError.ConnectionError(msg)) => msg == "connection is closed"
+        _ => false
+    }
+}
+
+fn is_finalized_err[T](r: Result[T, DBError]) -> Bool {
+    match r {
+        Err(DBError.ExecError(msg)) => msg == "statement is finalized"
+        _ => false
+    }
+}
+
+// A file database, so a statement that stays open holds a read lock that a second
+// connection can see: an insert from another connection fails at once while it is held.
+fn scratch_db(tag: Str) -> Str ! Env.Read {
+    "/tmp/blink_sqlite_stmt_{env.pid()}_{tag}.db"
+}
+
+fn seed_two_rows(tag: Str) -> Result[Str, DBError] ! FS, Time, Rand, Env.Read {
+    let path = scratch_db(tag)
+    let _ = fs.delete(path)
+    let _ = fs.delete("{path}-journal")
+    with sqlite.connect(path)? {
+        db.exec("create table t (x int)")?
+        db.exec("insert into t values (1)")?
+        db.exec("insert into t values (2)")?
+    }
+    Ok(path)
+}
+
+fn can_write(path: Str) -> Bool ! FS, Time, Rand {
+    match sqlite.connect(path) {
+        Ok(conn) => {
+            with conn {
+                db.exec("insert into t values (9)").is_ok()
+            }
+        }
+        Err(_) => false
+    }
+}
+
+fn hold_a_row() -> Result[Stmt, DBError] ! DB {
+    let s = db.prepare("select x from t")?
+    assert_eq(s.step()?, STEP_ROW)
+    Ok(s)
+}
+
+fn stop() -> Result[(), DBError] {
+    Err(DBError.ExecError("stop"))
+}
+
+// --- Prepared statements on an open connection ---
+
+test "a prepared statement binds, steps, reads its columns and resets" {
+    with sqlite.connect(":memory:")? {
+        db.exec("create table users (name text, age int)")?
+        db.exec("insert into users values ('ada', 36)")?
+        db.exec("insert into users values ('bob', 25)")?
+        let s = db.prepare("select name, age from users where age > ?")?
+        s.bind_int(1, 30)?
+        assert_eq(s.step()?, STEP_ROW)
+        assert_eq(s.column_text(0), "ada")
+        assert_eq(s.column_int(1), 36)
+        assert_eq(s.step()?, STEP_DONE)
+        s.reset()?
+        s.bind_int(1, 20)?
+        let mut n = 0
+        while s.step()? == STEP_ROW {
+            n = n + 1
+        }
+        assert_eq(n, 2)
+        let t = db.prepare("select age from users where name = ?")?
+        t.bind_text(1, "bob")?
+        assert_eq(t.step()?, STEP_ROW)
+        assert_eq(t.column_int(0), 25)
+        s.finalize()?
+        t.finalize()?
+    }
+}
+
+test "a template binds each of its parameters by type" {
+    with sqlite.connect(":memory:")? {
+        db.exec("create table t (i int, f real, b int, s text)")?
+        let i = 7
+        let f = 2.5
+        let b = true
+        let s = "it's"
+        db.exec("insert into t values ({i}, {f}, {b}, {s})")?
+        let row = db.query_one("select i, f, b, s from t where s = {s}")?.unwrap()
+        assert_eq(row.get_int("i").unwrap(), 7)
+        assert_eq(row.get_at(1) ?? "", "2.5")
+        assert_eq(row.get_int("b").unwrap(), 1)
+        assert_eq(row.get_at(3) ?? "", "it's")
+    }
+}
+
+test "a column of SQL NULL reads as the empty Str" {
+    with sqlite.connect(":memory:")? {
+        let s = db.prepare("select null")?
+        assert_eq(s.step()?, STEP_ROW)
+        assert_eq(s.column_text(0), "")
+        s.finalize()?
+    }
+}
+
+test "a statement after finalize gets the finalized error, and a second finalize is a no-op" {
+    with sqlite.connect(":memory:")? {
+        db.exec("create table t (x int)")?
+        db.exec("insert into t values (3)")?
+        let stmt = db.prepare("select x from t where x = ?")?
+        stmt.bind_int(1, 3)?
+        assert_eq(stmt.step()?, STEP_ROW)
+        assert_eq(stmt.column_int(0), 3)
+        stmt.finalize()?
+        assert(stmt.finalize().is_ok())
+        stmt.close()
+        assert(is_finalized_err(stmt.step()))
+        assert(is_finalized_err(stmt.reset()))
+        assert(is_finalized_err(stmt.bind_int(1, 3)))
+        assert(is_finalized_err(stmt.bind_text(1, "3")))
+    }
+}
+
+test "a statement column read after finalize panics" {
+    with sqlite.connect(":memory:")? {
+        let stmt = db.prepare("select 1")?
+        stmt.finalize()?
+        assert_panics(matching: "statement is finalized") {
+            let _ = stmt.column_int(0)
+        }
+        assert_panics(matching: "statement is finalized") {
+            let _ = stmt.column_text(0)
+        }
+    }
+}
+
+test "finalize, the close of with as and the exit of the connection release a Stmt once" {
+    with sqlite.connect(":memory:")? {
+        db.exec("create table t (x int)")?
+        with db.prepare("insert into t values (1)")? as s {
+            assert_eq(s.step()?, STEP_DONE)
+            s.finalize()?
+            s.finalize()?
+        }
+        assert_eq(db.query("select x from t")?.len(), 1)
+    }
+}
+
+// --- Tokens this connection did not make ---
+
+test "a connection refuses a token from Stmt.new with the owner Err" {
+    with sqlite.connect(":memory:")? {
+        let s = Stmt.new()
+        assert(is_owner_err(s.step()))
+        assert(is_owner_err(s.reset()))
+        assert(is_owner_err(s.bind_int(1, 1)))
+        assert(is_owner_err(s.bind_text(1, "a")))
+        assert(is_owner_err(s.finalize()))
+        assert_panics(matching: "statement belongs to another connection") {
+            let _ = s.column_int(0)
+        }
+        assert_panics(matching: "statement belongs to another connection") {
+            let _ = s.column_text(0)
+        }
+    }
+}
+
+test "a Stmt kept past its with is refused by a second connection" {
+    let mut kept: Option[Stmt] = None
+    with sqlite.connect(":memory:")? {
+        kept = Some(db.prepare("select 1")?)
+    }
+    let s = kept.unwrap()
+    with sqlite.connect(":memory:")? {
+        match s.step() {
+            Ok(_) => assert(false, "a second connection ran a Stmt it did not make")
+            Err(e) => assert_eq("{e}", "exec_error: statement belongs to another connection")
+        }
+        assert(is_owner_err(s.finalize()))
+    }
+}
+
+test "a Stmt of one open connection is refused under another open connection" {
+    with sqlite.connect(":memory:")? {
+        let s = db.prepare("select 1")?
+        with sqlite.connect(":memory:")? {
+            assert(is_owner_err(s.step()))
+            assert_panics(matching: "statement belongs to another connection") {
+                let _ = s.column_int(0)
+            }
+        }
+        assert_eq(s.step()?, STEP_ROW)
+        assert_eq(s.column_int(0), 1)
+    }
+}
+
+// The mock leaves out step, so a step goes on to the connection outside it, which did not
+// make the mock's token.
+fn no_step_db() -> Handler[DB ! DB.Write] ! State {
+    let s1 = Stmt.new()
+    handler DB {
+        fn query(_sql: Template[DB]) -> Result[List[Row], DBError] { Ok([]) }
+        fn query_one(_sql: Template[DB]) -> Result[Option[Row], DBError] { Ok(None) }
+        fn prepare(_sql: Template[DB]) -> Result[Stmt, DBError] { Ok(s1) }
+        fn bind_int(_s: Stmt, _idx: Int, _val: Int) -> Result[(), DBError] { Ok(()) }
+        fn bind_text(_s: Stmt, _idx: Int, _val: Str) -> Result[(), DBError] { Ok(()) }
+        fn column_int(_s: Stmt, _idx: Int) -> Int { 7 }
+        fn column_text(_s: Stmt, _idx: Int) -> Str { "ada" }
+        fn reset(_s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn finalize(_s: Stmt) -> Result[(), DBError] { Ok(()) }
+        fn exec(_sql: Template[DB]) -> Result[(), DBError] { Ok(()) }
+        fn execute(_sql: Template[DB]) -> Result[Int, DBError] { Ok(1) }
+        fn begin() -> Result[(), DBError] { Ok(()) }
+        fn commit() -> Result[(), DBError] { Ok(()) }
+        fn rollback() -> Result[(), DBError] { Ok(()) }
+    }
+}
+
+test "a mock that omits step forwards it to the connection, which refuses the mock's Stmt" {
+    with sqlite.connect(":memory:")? {
+        with no_step_db() {
+            let s = db.prepare("select 1")?
+            match s.step() {
+                Ok(_) => assert(false, "the connection ran the mock's Stmt")
+                Err(e) => assert_eq("{e}", "exec_error: statement belongs to another connection")
+            }
+        }
+    }
+}
+
+// --- A closed connection ---
+
+@allow(ScopedValueEnteredTwice)
+test "a second with on a closed connection gets the closed error from every op" {
+    let conn = sqlite.connect(":memory:")?
+    with conn {
+        db.exec("create table t (x int)")?
+    }
+    with conn {
+        assert(is_closed_err(db.exec("insert into t values (1)")))
+        assert(is_closed_err(db.execute("insert into t values (1)")))
+        assert(is_closed_err(db.query("select x from t")))
+        assert(is_closed_err(db.query_one("select x from t")))
+        assert(is_closed_err(db.prepare("select x from t")))
+        assert(is_closed_err(db.begin()))
+        assert(is_closed_err(db.commit()))
+        assert(is_closed_err(db.rollback()))
+    }
+}
+
+@allow(ScopedValueEnteredTwice)
+test "a copy of a connection sees that the original closed" {
+    let conn = sqlite.connect(":memory:")?
+    let copy = conn
+    with conn {
+        db.exec("create table t (x int)")?
+    }
+    with copy {
+        assert(is_closed_err(db.exec("insert into t values (1)")))
+    }
+}
+
+// A Stmt op runs through the handler of DB, so the closed connection is entered again to
+// reach the handler that made the Stmt.
+@allow(ScopedValueEnteredTwice)
+test "a statement whose connection closed gets the closed error, and can still be finalized" {
+    let conn = sqlite.connect(":memory:")?
+    let mut kept: Option[Stmt] = None
+    with conn {
+        kept = Some(db.prepare("select 1")?)
+    }
+    let stmt = kept.unwrap()
+    with conn {
+        assert(is_closed_err(stmt.step()))
+        assert(is_closed_err(stmt.reset()))
+        assert(is_closed_err(stmt.bind_int(1, 1)))
+        assert_panics(matching: "connection is closed") {
+            let _ = stmt.column_int(0)
+        }
+        assert(stmt.finalize().is_ok())
+        stmt.close()
+    }
+}
+
+// The closed check comes before the lookup of the token (sections/04_effects.md §4.7.2), so a
+// closed connection gives its own Err even for a Stmt that another connection made.
+@allow(ScopedValueEnteredTwice)
+test "a Stmt of an open connection run under a closed connection gets the closed Err" {
+    let closed = sqlite.connect(":memory:")?
+    with closed {
+        db.exec("select 1")?
+    }
+    with sqlite.connect(":memory:")? {
+        let s = db.prepare("select 1")?
+        with closed {
+            match s.step() {
+                Ok(_) => assert(false, "a closed connection ran a Stmt")
+                Err(e) => assert_eq("{e}", "connection_error: connection is closed")
+            }
+            assert_panics(matching: "connection is closed") {
+                let _ = s.column_int(0)
+            }
+        }
+        assert_eq(s.step()?, STEP_ROW)
+    }
+}
+
+// --- The exit sweep ---
+
+fn exit_by_question_mark(path: Str) -> Result[(), DBError] ! FS, Time, Rand {
+    with sqlite.connect(path)? {
+        hold_a_row()?
+        stop()?
+    }
+    Ok(())
+}
+
+fn exit_by_return(path: Str) -> Int ! FS, Time, Rand {
+    with sqlite.connect(path).unwrap() {
+        hold_a_row().unwrap()
+        return 1
+    }
+    0
+}
+
+test "a held read lock blocks a second connection until the Stmt is finalized" {
+    let path = seed_two_rows("lock_probe")?
+    with sqlite.connect(path)? {
+        let s = hold_a_row()?
+        assert(!can_write(path))
+        s.finalize()?
+        assert(can_write(path))
+    }
+    fs.delete(path)?
+}
+
+test "the exit at the end of the block finalizes the open Stmt and releases the file" {
+    let path = seed_two_rows("sweep_end")?
+    with sqlite.connect(path)? {
+        hold_a_row()?
+    }
+    assert(can_write(path))
+    fs.delete(path)?
+}
+
+test "the exit by ? finalizes the open Stmt and releases the file" {
+    let path = seed_two_rows("sweep_question")?
+    assert(exit_by_question_mark(path).is_err())
+    assert(can_write(path))
+    fs.delete(path)?
+}
+
+test "the exit by return finalizes the open Stmt and releases the file" {
+    let path = seed_two_rows("sweep_return")?
+    assert_eq(exit_by_return(path), 1)
+    assert(can_write(path))
+    fs.delete(path)?
+}
+
+test "the exit by break finalizes the open Stmt and releases the file" {
+    let path = seed_two_rows("sweep_break")?
+    loop {
+        with sqlite.connect(path)? {
+            hold_a_row()?
+            break
+        }
+    }
+    assert(can_write(path))
+    fs.delete(path)?
+}
+
+test "the exit by a caught panic finalizes the open Stmt and releases the file" {
+    let path = seed_two_rows("sweep_panic")?
+    assert_panics(matching: "boom") {
+        with sqlite.connect(path).unwrap() {
+            hold_a_row().unwrap()
+            panic("boom")
+        }
+    }
+    assert(can_write(path))
+    fs.delete(path)?
+}
+
+test "every open Stmt is finalized, not only the last one" {
+    let path = seed_two_rows("sweep_many")?
+    with sqlite.connect(path)? {
+        hold_a_row()?
+        hold_a_row()?
+        hold_a_row()?
+    }
+    assert(can_write(path))
+    fs.delete(path)?
+}
+
+test "a query that fails at step leaves no lock after exit" {
+    let path = seed_two_rows("sweep_failed_query")?
+    with sqlite.connect(path)? {
+        assert(db.query("select abs(-9223372036854775807 - 1) from t").is_err())
+    }
+    assert(can_write(path))
+    fs.delete(path)?
+}
+
+@allow(ScopedValueEnteredTwice)
+test "a second with closes nothing again and its prepare and step get the closed error" {
+    let path = seed_two_rows("sweep_twice")?
+    let c = sqlite.connect(path)?
+    let mut kept: Option[Stmt] = None
+    with c {
+        kept = Some(hold_a_row()?)
+    }
+    let s = kept.unwrap()
+    with c {
+        assert(is_closed_err(db.prepare("select x from t")))
+        assert(is_closed_err(s.step()))
+        assert(s.finalize().is_ok())
+    }
+    assert(can_write(path))
+    fs.delete(path)?
+}
+
+// sqlite prepares no statement for SQL with no statement in it, and the exit of the
+// connection must still return.
+test "the exit of a connection returns after empty or comment-only SQL" {
+    with sqlite.connect(":memory:")? {
+        db.exec("")?
+        db.exec("-- x")?
+        assert_eq(db.query("")?.len(), 0)
+        assert(db.query_one("-- x")?.is_none())
+    }
+    with sqlite.connect(":memory:")? {
+        let _ = db.prepare("")
+        let _ = db.prepare("-- x")
+    }
+}
+
+// --- with arena ---
+
+// Allocations after the arena exits reuse its memory, so they overwrite any part of a
+// Stmt that the arena held.
+fn churn() -> Int {
+    let mut junk: List[Str] = []
+    let mut i = 0
+    while i < 20000 {
+        junk.push("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx{i}")
+        i = i + 1
+    }
+    junk.len()
+}
+
+test "a Stmt prepared inside with arena still works after the arena exits" {
+    with sqlite.connect(":memory:")? {
+        let s = with arena {
+            db.prepare("select 41 + 1").unwrap()
+        }
+        assert_eq(churn(), 20000)
+        assert_eq(s.step()?, STEP_ROW)
+        assert_eq(s.column_int(0), 42)
+        s.finalize()?
+    }
+}
+
+test "the exit of a connection finalizes a Stmt that an arena dropped" {
+    let path = seed_two_rows("sweep_arena")?
+    with sqlite.connect(path)? {
+        let n = with arena {
+            let s = db.prepare("select x from t").unwrap()
+            s.step().unwrap()
+        }
+        assert_eq(n, STEP_ROW)
+        assert_eq(churn(), 20000)
+        let s2 = db.prepare("select x from t")?
+        assert_eq(s2.step()?, STEP_ROW)
+    }
+    assert(can_write(path))
+    fs.delete(path)?
+}

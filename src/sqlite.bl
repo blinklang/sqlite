@@ -1,0 +1,486 @@
+// The SQLite driver for the DB effect of std.db.
+//
+//     with sqlite.connect("app.db")? {
+//         db.exec("create table t (x int)")?
+//     }
+//
+// The handles never leave this module. The closed state and the record of statements live in
+// a List and a Map, which are shared cells (§3.6), so every copy of a Connection and every
+// `with` of it sees a close or a finalize.
+
+import std.db.{DB}
+import std.db_row.{Row}
+import std.db_error.{DBError}
+import std.db_stmt.{Stmt, STEP_ROW, STEP_DONE}
+import std.template.{TPL_INT, TPL_FLOAT, TPL_BOOL, TPL_STR}
+
+@ffi.opaque(header: "sqlite3.h", name: "sqlite3")
+type Db
+
+@ffi.opaque(header: "sqlite3.h", name: "sqlite3_stmt")
+type RawStmt
+
+// --- Bindings ---
+// Open, close, prepare, reset and finalize touch the database file. Exec and step can also
+// read the clock, sleep on a busy lock and draw random bytes for a temp file name. The
+// others touch only what their arguments reach.
+
+@ffi("sqlite_shim", "sqlite_shim_open", header: "sqlite_shim.h")
+@trusted(audit: "SQLITE-OPEN")
+fn c_open(path: Ptr[U8]) -> Option[Db] ! FS.Read, FS.Write, FS.Delete
+
+@ffi("sqlite_shim", "sqlite_shim_close", header: "sqlite_shim.h")
+@trusted(audit: "SQLITE-HANDLE")
+fn c_close(db: Db) -> Int ! FS.Read, FS.Write, FS.Delete
+
+@ffi("sqlite_shim", "sqlite_shim_exec", header: "sqlite_shim.h")
+@trusted(audit: "SQLITE-TEXT-IN")
+fn c_exec(db: Db, sql: Ptr[U8]) -> Int ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand
+
+@ffi("sqlite_shim", "sqlite_shim_prepare", header: "sqlite_shim.h")
+@trusted(audit: "SQLITE-TEXT-IN")
+fn c_prepare(db: Db, sql: Ptr[U8]) -> Option[RawStmt] ! FS.Read, FS.Write, FS.Delete
+
+@ffi("sqlite_shim", "sqlite_shim_errcode", header: "sqlite_shim.h")
+@trusted(audit: "SQLITE-HANDLE")
+fn c_errcode(db: Db) -> Int ! ()
+
+@ffi("sqlite_shim", "sqlite_shim_errmsg", header: "sqlite_shim.h")
+@trusted(audit: "SQLITE-TEXT-OUT")
+fn c_errmsg(db: Db) -> Ptr[U8] ! ()
+
+@ffi("sqlite_shim", "sqlite_shim_last_insert_rowid", header: "sqlite_shim.h")
+@trusted(audit: "SQLITE-HANDLE")
+fn c_last_insert_rowid(db: Db) -> Int ! ()
+
+@ffi("sqlite_shim", "sqlite_shim_bind_int", header: "sqlite_shim.h")
+@trusted(audit: "SQLITE-HANDLE")
+fn c_bind_int(s: RawStmt, idx: Int, val: Int) -> Int ! ()
+
+@ffi("sqlite_shim", "sqlite_shim_bind_double", header: "sqlite_shim.h")
+@trusted(audit: "SQLITE-HANDLE")
+fn c_bind_double(s: RawStmt, idx: Int, val: Float) -> Int ! ()
+
+@ffi("sqlite_shim", "sqlite_shim_bind_text", header: "sqlite_shim.h")
+@trusted(audit: "SQLITE-TEXT-IN")
+fn c_bind_text(s: RawStmt, idx: Int, val: Ptr[U8]) -> Int ! ()
+
+@ffi("sqlite_shim", "sqlite_shim_step", header: "sqlite_shim.h")
+@trusted(audit: "SQLITE-HANDLE")
+fn c_step(s: RawStmt) -> Int ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand
+
+@ffi("sqlite_shim", "sqlite_shim_reset", header: "sqlite_shim.h")
+@trusted(audit: "SQLITE-HANDLE")
+fn c_reset(s: RawStmt) -> Int ! FS.Read, FS.Write, FS.Delete
+
+@ffi("sqlite_shim", "sqlite_shim_finalize", header: "sqlite_shim.h")
+@trusted(audit: "SQLITE-HANDLE")
+fn c_finalize(s: RawStmt) -> Int ! FS.Read, FS.Write, FS.Delete
+
+@ffi("sqlite_shim", "sqlite_shim_column_count", header: "sqlite_shim.h")
+@trusted(audit: "SQLITE-HANDLE")
+fn c_column_count(s: RawStmt) -> Int ! ()
+
+@ffi("sqlite_shim", "sqlite_shim_column_int", header: "sqlite_shim.h")
+@trusted(audit: "SQLITE-HANDLE")
+fn c_column_int(s: RawStmt, col: Int) -> Int ! ()
+
+@ffi("sqlite_shim", "sqlite_shim_column_text", header: "sqlite_shim.h")
+@trusted(audit: "SQLITE-TEXT-OUT")
+fn c_column_text(s: RawStmt, col: Int) -> Ptr[U8] ! ()
+
+@ffi("sqlite_shim", "sqlite_shim_column_name", header: "sqlite_shim.h")
+@trusted(audit: "SQLITE-TEXT-OUT")
+fn c_column_name(s: RawStmt, col: Int) -> Ptr[U8] ! ()
+
+// --- Str wrappers ---
+
+fn open_db(path: Str) -> Option[Db] ! FS.Read, FS.Write, FS.Delete {
+    with ffi.scope() as scope {
+        c_open(scope.cstr(path))
+    }
+}
+
+fn exec_raw(db: Db, sql: Str) -> Int ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand {
+    with ffi.scope() as scope {
+        c_exec(db, scope.cstr(sql))
+    }
+}
+
+fn prepare_raw(db: Db, sql: Str) -> Option[RawStmt] ! FS.Read, FS.Write, FS.Delete {
+    with ffi.scope() as scope {
+        c_prepare(db, scope.cstr(sql))
+    }
+}
+
+fn bind_text_raw(s: RawStmt, idx: Int, val: Str) -> Int {
+    with ffi.scope() as scope {
+        c_bind_text(s, idx, scope.cstr(val))
+    }
+}
+
+fn errmsg(db: Db) -> Str {
+    c_errmsg(db).to_str() ?? ""
+}
+
+// SQL NULL reads as "".
+fn column_text_raw(s: RawStmt, col: Int) -> Str {
+    c_column_text(s, col).to_str() ?? ""
+}
+
+fn column_name_raw(s: RawStmt, col: Int) -> Str {
+    c_column_name(s, col).to_str() ?? ""
+}
+
+// --- Statements of the one-shot operations ---
+// A prepared statement is None for SQL with no statement in it: it has no columns, steps
+// straight to done and has nothing to finalize.
+
+fn step_opt(s: Option[RawStmt]) -> Int ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand {
+    match s {
+        Some(raw) => c_step(raw)
+        None => STEP_DONE
+    }
+}
+
+fn finalize_opt(s: Option[RawStmt]) -> Int ! FS.Read, FS.Write, FS.Delete {
+    match s {
+        Some(raw) => c_finalize(raw)
+        None => 0
+    }
+}
+
+fn column_count_opt(s: Option[RawStmt]) -> Int {
+    match s {
+        Some(raw) => c_column_count(raw)
+        None => 0
+    }
+}
+
+fn reassemble_sql(tpl: Template[DB]) -> Str {
+    let parts: List[Str] = tpl.parts()
+    let sb = StringBuilder.new()
+    let mut i = 0
+    while i < parts.len() {
+        sb.write(parts.get(i) ?? "")
+        if i < tpl.count() {
+            sb.write("?{i + 1}")
+        }
+        i = i + 1
+    }
+    sb.to_str()
+}
+
+fn bind_template(s: RawStmt, tpl: Template[DB]) -> Int {
+    let mut i = 0
+    while i < tpl.count() {
+        let tag = tpl.type_tag(i)
+        let mut rc = 0
+        if tag == TPL_INT {
+            rc = c_bind_int(s, i + 1, tpl.get_int(i))
+        } else if tag == TPL_FLOAT {
+            rc = c_bind_double(s, i + 1, tpl.get_float(i))
+        } else if tag == TPL_BOOL {
+            rc = c_bind_int(s, i + 1, if tpl.get_bool(i) { 1 } else { 0 })
+        } else if tag == TPL_STR {
+            rc = bind_text_raw(s, i + 1, tpl.get_str(i))
+        }
+        if rc != 0 { return rc }
+        i = i + 1
+    }
+    0
+}
+
+fn prepare_and_bind(db: Db, tpl: Template[DB]) -> Result[Option[RawStmt], DBError] ! FS.Read, FS.Write, FS.Delete {
+    let stmt = prepare_raw(db, reassemble_sql(tpl))
+    match stmt {
+        Some(raw) => {
+            if bind_template(raw, tpl) != 0 {
+                let msg = errmsg(db)
+                c_finalize(raw)
+                return Err(DBError.ExecError(msg))
+            }
+        }
+        None => {
+            if c_errcode(db) != 0 { return Err(DBError.ExecError(errmsg(db))) }
+        }
+    }
+    Ok(stmt)
+}
+
+fn read_columns(s: Option[RawStmt]) -> List[Str] {
+    let mut out: List[Str] = []
+    match s {
+        Some(raw) => {
+            let mut i = 0
+            while i < c_column_count(raw) {
+                out.push(column_name_raw(raw, i))
+                i = i + 1
+            }
+        }
+        None => {}
+    }
+    out
+}
+
+fn read_row(raw: RawStmt, ncols: Int) -> List[Str] {
+    let mut data: List[Str] = []
+    let mut i = 0
+    while i < ncols {
+        data.push(column_text_raw(raw, i))
+        i = i + 1
+    }
+    data
+}
+
+fn run_query(db: Db, tpl: Template[DB]) -> Result[List[Row], DBError] ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand {
+    let stmt = prepare_and_bind(db, tpl)?
+    let ncols = column_count_opt(stmt)
+    let columns = read_columns(stmt)
+    let mut rows: List[Row] = []
+    let mut rc = step_opt(stmt)
+    while rc == STEP_ROW {
+        match stmt {
+            Some(raw) => rows.push(Row { data: read_row(raw, ncols), columns: columns })
+            None => {}
+        }
+        rc = step_opt(stmt)
+    }
+    // The message goes before the finalize, which resets the error of the database.
+    let msg = if rc != STEP_DONE { errmsg(db) } else { "" }
+    finalize_opt(stmt)
+    if rc != STEP_DONE { return Err(DBError.QueryError(msg)) }
+    Ok(rows)
+}
+
+fn run_query_one(db: Db, tpl: Template[DB]) -> Result[Option[Row], DBError] ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand {
+    let stmt = prepare_and_bind(db, tpl)?
+    let ncols = column_count_opt(stmt)
+    let columns = read_columns(stmt)
+    let rc = step_opt(stmt)
+    let mut row: Option[Row] = None
+    if rc == STEP_ROW {
+        match stmt {
+            Some(raw) => { row = Some(Row { data: read_row(raw, ncols), columns: columns }) }
+            None => {}
+        }
+    }
+    let failed = rc != STEP_ROW && rc != STEP_DONE
+    let msg = if failed { errmsg(db) } else { "" }
+    finalize_opt(stmt)
+    if failed { return Err(DBError.QueryError(msg)) }
+    Ok(row)
+}
+
+// Steps to the end, so an exec of a statement that returns rows still runs all of it.
+fn run_to_done(db: Db, tpl: Template[DB]) -> Result[(), DBError] ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand {
+    let stmt = prepare_and_bind(db, tpl)?
+    let mut rc = step_opt(stmt)
+    while rc == STEP_ROW {
+        rc = step_opt(stmt)
+    }
+    let msg = if rc != STEP_DONE { errmsg(db) } else { "" }
+    finalize_opt(stmt)
+    if rc != STEP_DONE { return Err(DBError.ExecError(msg)) }
+    Ok(())
+}
+
+fn exec_str(db: Db, sql: Str) -> Result[(), DBError] ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand {
+    if exec_raw(db, sql) != 0 {
+        return Err(DBError.ExecError(errmsg(db)))
+    }
+    Ok(())
+}
+
+// --- Prepared statements (sections/04_effects.md §4.4.10) ---
+
+// The record of the tokens one connection made. A token not in it is a token this connection
+// did not make. The value is None once the statement is finalized; it is a bare pointer, not
+// a box, so a value stored inside a `with arena` does not dangle after the block.
+type StmtRecord = Map[Stmt, Option[RawStmt]]
+
+fn check_open(closed: List[Bool]) -> Result[(), DBError] {
+    if !closed.is_empty() {
+        return Err(DBError.ConnectionError("connection is closed"))
+    }
+    Ok(())
+}
+
+fn stmt_known(stmts: StmtRecord, s: Stmt) -> Result[Option[RawStmt], DBError] {
+    match stmts.get(s) {
+        Some(raw) => Ok(raw)
+        None => Err(DBError.ExecError("statement belongs to another connection"))
+    }
+}
+
+// The closed check comes first: the exit of a connection finalizes every statement, and a
+// closed connection gives its own Err even for a token another connection made (§4.7.2).
+fn stmt_live(stmts: StmtRecord, closed: List[Bool], s: Stmt) -> Result[RawStmt, DBError] {
+    check_open(closed)?
+    match stmt_known(stmts, s)? {
+        Some(raw) => Ok(raw)
+        None => Err(DBError.ExecError("statement is finalized"))
+    }
+}
+
+// The column reads return no Result, so a Stmt that fails a check is a panic, not a made-up
+// value.
+fn stmt_live_for_column(stmts: StmtRecord, closed: List[Bool], s: Stmt) -> RawStmt {
+    match stmt_live(stmts, closed, s) {
+        Ok(raw) => raw
+        Err(e) => panic("cannot read a column: {e}")
+    }
+}
+
+fn stmt_rc(db: Db, rc: Int) -> Result[(), DBError] {
+    if rc != 0 {
+        return Err(DBError.ExecError(errmsg(db)))
+    }
+    Ok(())
+}
+
+fn stmt_prepare(db: Db, mut stmts: StmtRecord, closed: List[Bool], sql: Template[DB]) -> Result[Stmt, DBError] ! FS.Read, FS.Write, FS.Delete, State {
+    check_open(closed)?
+    let raw = prepare_and_bind(db, sql)?
+    let s = Stmt.new()
+    stmts.insert(s, raw)
+    Ok(s)
+}
+
+fn stmt_step(db: Db, stmts: StmtRecord, closed: List[Bool], s: Stmt) -> Result[Int, DBError] ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand {
+    let rc = c_step(stmt_live(stmts, closed, s)?)
+    if rc != STEP_DONE && rc != STEP_ROW {
+        stmt_rc(db, rc)?
+    }
+    Ok(rc)
+}
+
+// A finalized token stays in the record, so a second finalize does nothing and gives Ok, as
+// does the finalize of a Stmt that the exit of the connection already finalized.
+fn stmt_finalize(db: Db, mut stmts: StmtRecord, s: Stmt) -> Result[(), DBError] ! FS.Read, FS.Write, FS.Delete {
+    match stmt_known(stmts, s)? {
+        Some(raw) => {
+            stmts.insert(s, None)
+            stmt_rc(db, c_finalize(raw))
+        }
+        None => Ok(())
+    }
+}
+
+fn handler_for(db: Db, stmts: StmtRecord, closed: List[Bool]) -> Handler[DB ! (FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, State)] {
+    handler DB {
+        fn query(sql: Template[DB]) -> Result[List[Row], DBError] {
+            check_open(closed)?
+            run_query(db, sql)
+        }
+        fn query_one(sql: Template[DB]) -> Result[Option[Row], DBError] {
+            check_open(closed)?
+            run_query_one(db, sql)
+        }
+        fn prepare(sql: Template[DB]) -> Result[Stmt, DBError] {
+            stmt_prepare(db, stmts, closed, sql)
+        }
+        fn exec(sql: Template[DB]) -> Result[(), DBError] {
+            check_open(closed)?
+            run_to_done(db, sql)
+        }
+        fn execute(sql: Template[DB]) -> Result[Int, DBError] {
+            check_open(closed)?
+            run_to_done(db, sql)?
+            Ok(c_last_insert_rowid(db))
+        }
+        fn begin() -> Result[(), DBError] {
+            check_open(closed)?
+            exec_str(db, "BEGIN")
+        }
+        fn commit() -> Result[(), DBError] {
+            check_open(closed)?
+            exec_str(db, "COMMIT")
+        }
+        fn rollback() -> Result[(), DBError] {
+            check_open(closed)?
+            exec_str(db, "ROLLBACK")
+        }
+        fn bind_int(s: Stmt, idx: Int, val: Int) -> Result[(), DBError] {
+            let raw = stmt_live(stmts, closed, s)?
+            stmt_rc(db, c_bind_int(raw, idx, val))
+        }
+        fn bind_text(s: Stmt, idx: Int, val: Str) -> Result[(), DBError] {
+            let raw = stmt_live(stmts, closed, s)?
+            stmt_rc(db, bind_text_raw(raw, idx, val))
+        }
+        fn column_int(s: Stmt, idx: Int) -> Int {
+            c_column_int(stmt_live_for_column(stmts, closed, s), idx)
+        }
+        fn column_text(s: Stmt, idx: Int) -> Str {
+            column_text_raw(stmt_live_for_column(stmts, closed, s), idx)
+        }
+        fn reset(s: Stmt) -> Result[(), DBError] {
+            let raw = stmt_live(stmts, closed, s)?
+            stmt_rc(db, c_reset(raw))
+        }
+        fn finalize(s: Stmt) -> Result[(), DBError] {
+            stmt_finalize(db, stmts, s)
+        }
+        fn step(s: Stmt) -> Result[Int, DBError] {
+            stmt_step(db, stmts, closed, s)
+        }
+    }
+}
+
+// --- Connection ---
+
+/// An open SQLite database. `with sqlite.connect(path)? { ... }` installs its DB handler for
+/// the block, then finalizes each statement still open and closes the database when the
+/// block exits, on every exit path but an uncaught panic.
+pub type Connection {
+    db: Db
+    stmts: StmtRecord
+    // A List, not a Bool: a List is a shared cell (§3.6), so the close that one exit marks
+    // reaches every copy of the connection and every later `with` of it.
+    closed: List[Bool]
+}
+
+impl BlockHandler for Connection {
+    // The clause row holds the rows of the bindings the clauses run, and State, because the
+    // prepare clause makes each token with Stmt.new().
+    type Context = Handler[DB ! (FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, State)]
+
+    fn enter(self) -> Handler[DB ! (FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand, State)] {
+        handler_for(self.db, self.stmts, self.closed)
+    }
+
+    // The sweep runs before the close, because a statement left open keeps the closed
+    // database alive with its locks (sections/04_effects.md §4.7.2). A second exit finds
+    // every statement finalized and the connection closed, so it does nothing.
+    fn exit(self, _ok: Bool) ! FS.Read, FS.Write, FS.Delete {
+        if !self.closed.is_empty() { return }
+        // Map is a shared cell (§3.6): this is a second name for the map the handler writes,
+        // not a copy. A clone would find no statement.
+        let mut stmts = self.stmts
+        let mut open: List[Stmt] = []
+        for (s, raw) in stmts {
+            if raw.is_some() { open.push(s) }
+        }
+        for s in open {
+            match stmts.get(s) {
+                Some(Some(raw)) => {
+                    stmts.insert(s, None)
+                    c_finalize(raw)
+                }
+                _ => {}
+            }
+        }
+        c_close(self.db)
+        let mut closed = self.closed
+        closed.push(true)
+    }
+}
+
+/// Open the SQLite database at `path`, or report `ConnectionError` when it cannot be opened.
+pub fn connect(path: Str) -> Result[Connection, DBError] ! FS.Read, FS.Write, FS.Delete {
+    match open_db(path) {
+        Some(db) => Ok(Connection { db: db, stmts: Map.new(), closed: List.new() })
+        None => Err(DBError.ConnectionError("cannot open database at {path}"))
+    }
+}
