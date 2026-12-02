@@ -3,7 +3,7 @@
 
 import std.args
 import std.db.{DB}
-import std.db_error.{DBError, db_error_display}
+import std.db_error.{DBError}
 import sqlite
 
 fn scratch_db(tag: Str) -> Str ! Env.Read {
@@ -34,7 +34,7 @@ test "the with of a connection installs DB for its body" {
 test "connect reports a path it cannot open as ConnectionError" {
     match sqlite.connect("/nonexistent-blink-dir/sub/x.db") {
         Err(DBError.ConnectionError(msg)) => assert_eq(msg, "cannot open database at /nonexistent-blink-dir/sub/x.db")
-        Err(e) => assert_eq(db_error_display(e), "connection_error")
+        Err(e) => assert(false, "{e}")
         Ok(_) => assert(false, "a path in a missing dir opened")
     }
     assert(count_rows("/nonexistent-blink-dir/sub/x.db").is_err())
@@ -109,8 +109,8 @@ test "begin and rollback undo the writes between them, begin and commit keep the
     }
 }
 
-// Templates with no parameter once read their parts as the wrong type once std.args was
-// imported first.
+// An import of std.args before the first template must not change how a template with no
+// parameter reads its parts.
 test "a template with no parameter runs after an import of std.args" {
     let _ = args.argparser_new("t", "")
     with sqlite.connect(":memory:")? {

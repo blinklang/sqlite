@@ -1,5 +1,5 @@
 // Every Stmt method is a DB operation that the handler of a connection runs
-// (sections/04_effects.md §4.4.10). A connection answers only the Stmt values it made, and
+// (the Blink spec, §4.4.10). A connection answers only the Stmt values it made, and
 // gives a defined Err, never a freed sqlite3_stmt, for a token it did not make, a finalized
 // token, or any call after it closed. Its exit finalizes each Stmt still open, then closes
 // the database once, on every exit path but an uncaught panic.
@@ -303,7 +303,7 @@ test "a statement whose connection closed gets the closed error, and can still b
     }
 }
 
-// The closed check comes before the lookup of the token (sections/04_effects.md §4.7.2), so a
+// The closed check comes before the lookup of the token (the Blink spec, §4.7.2), so a
 // closed connection gives its own Err even for a Stmt that another connection made.
 @allow(ScopedValueEnteredTwice)
 test "a Stmt of an open connection run under a closed connection gets the closed Err" {
@@ -452,6 +452,38 @@ test "the exit of a connection returns after empty or comment-only SQL" {
     with sqlite.connect(":memory:")? {
         let _ = db.prepare("")
         let _ = db.prepare("-- x")
+    }
+}
+
+// A Stmt of SQL with no statement in it is live until finalized: it steps straight to done,
+// as the one-shot operations do, and has no parameter to bind.
+test "a Stmt of empty or comment-only SQL steps to done and finalizes once" {
+    with sqlite.connect(":memory:")? {
+        let s = db.prepare("-- x")?
+        assert_eq(s.step()?, STEP_DONE)
+        assert(s.reset().is_ok())
+        assert_eq(s.step()?, STEP_DONE)
+        assert(s.bind_int(1, 5).is_err())
+        assert(s.finalize().is_ok())
+        assert(is_finalized_err(s.step()))
+        assert(s.finalize().is_ok())
+        let e = db.prepare("")?
+        assert_eq(e.step()?, STEP_DONE)
+    }
+}
+
+// The shim takes an Int index and sqlite takes a C int: an index past the C int range is out
+// of range, never a wrap to a small index.
+test "a bind or column index past the C int range does not wrap" {
+    with sqlite.connect(":memory:")? {
+        let s = db.prepare("select 77, ?1")?
+        assert(s.bind_int(4294967297, 5).is_err())
+        assert(s.bind_text(4294967297, "x").is_err())
+        assert_eq(s.step()?, STEP_ROW)
+        assert_eq(s.column_int(4294967296), 0)
+        assert_eq(s.column_text(4294967296), "")
+        assert_eq(s.column_int(0), 77)
+        s.finalize()?
     }
 }
 

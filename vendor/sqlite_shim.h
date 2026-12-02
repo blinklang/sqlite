@@ -1,6 +1,6 @@
 /* C side of the Blink bindings in src/sqlite.bl.
- * Every integer crosses as int64_t, the C form of a Blink Int, so no binding depends on
- * the width of a sqlite `int`. */
+ * Every integer crosses as int64_t, the C form of a Blink Int. An index that does not fit a
+ * sqlite `int` is out of range, so no binding depends on the width of a sqlite `int`. */
 #ifndef SQLITE_SHIM_H
 #define SQLITE_SHIM_H
 

@@ -171,6 +171,10 @@ fn reassemble_sql(tpl: Template[DB]) -> Str {
     sb.to_str()
 }
 
+// No sqlite code: a template value whose type the driver does not bind fails the whole
+// statement, never binds NULL.
+const TAG_UNBOUND = -1
+
 fn bind_template(s: RawStmt, tpl: Template[DB]) -> Int {
     let mut i = 0
     while i < tpl.count() {
@@ -184,6 +188,8 @@ fn bind_template(s: RawStmt, tpl: Template[DB]) -> Int {
             rc = c_bind_int(s, i + 1, if tpl.get_bool(i) { 1 } else { 0 })
         } else if tag == TPL_STR {
             rc = bind_text_raw(s, i + 1, tpl.get_str(i))
+        } else {
+            return TAG_UNBOUND
         }
         if rc != 0 { return rc }
         i = i + 1
@@ -195,8 +201,9 @@ fn prepare_and_bind(db: Db, tpl: Template[DB]) -> Result[Option[RawStmt], DBErro
     let stmt = prepare_raw(db, reassemble_sql(tpl))
     match stmt {
         Some(raw) => {
-            if bind_template(raw, tpl) != 0 {
-                let msg = errmsg(db)
+            let rc = bind_template(raw, tpl)
+            if rc != 0 {
+                let msg = if rc == TAG_UNBOUND { "cannot bind a template value of this type" } else { errmsg(db) }
                 c_finalize(raw)
                 return Err(DBError.ExecError(msg))
             }
@@ -208,12 +215,12 @@ fn prepare_and_bind(db: Db, tpl: Template[DB]) -> Result[Option[RawStmt], DBErro
     Ok(stmt)
 }
 
-fn read_columns(s: Option[RawStmt]) -> List[Str] {
+fn read_columns(s: Option[RawStmt], ncols: Int) -> List[Str] {
     let mut out: List[Str] = []
     match s {
         Some(raw) => {
             let mut i = 0
-            while i < c_column_count(raw) {
+            while i < ncols {
                 out.push(column_name_raw(raw, i))
                 i = i + 1
             }
@@ -236,7 +243,7 @@ fn read_row(raw: RawStmt, ncols: Int) -> List[Str] {
 fn run_query(db: Db, tpl: Template[DB]) -> Result[List[Row], DBError] ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand {
     let stmt = prepare_and_bind(db, tpl)?
     let ncols = column_count_opt(stmt)
-    let columns = read_columns(stmt)
+    let columns = read_columns(stmt, ncols)
     let mut rows: List[Row] = []
     let mut rc = step_opt(stmt)
     while rc == STEP_ROW {
@@ -246,7 +253,7 @@ fn run_query(db: Db, tpl: Template[DB]) -> Result[List[Row], DBError] ! FS.Read,
         }
         rc = step_opt(stmt)
     }
-    // The message goes before the finalize, which resets the error of the database.
+    // The message is read while the statement that failed still exists.
     let msg = if rc != STEP_DONE { errmsg(db) } else { "" }
     finalize_opt(stmt)
     if rc != STEP_DONE { return Err(DBError.QueryError(msg)) }
@@ -256,7 +263,7 @@ fn run_query(db: Db, tpl: Template[DB]) -> Result[List[Row], DBError] ! FS.Read,
 fn run_query_one(db: Db, tpl: Template[DB]) -> Result[Option[Row], DBError] ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand {
     let stmt = prepare_and_bind(db, tpl)?
     let ncols = column_count_opt(stmt)
-    let columns = read_columns(stmt)
+    let columns = read_columns(stmt, ncols)
     let rc = step_opt(stmt)
     let mut row: Option[Row] = None
     if rc == STEP_ROW {
@@ -292,12 +299,20 @@ fn exec_str(db: Db, sql: Str) -> Result[(), DBError] ! FS.Read, FS.Write, FS.Del
     Ok(())
 }
 
-// --- Prepared statements (sections/04_effects.md §4.4.10) ---
+// --- Prepared statements (the Blink spec, §4.4.10) ---
 
-// The record of the tokens one connection made. A token not in it is a token this connection
-// did not make. The value is None once the statement is finalized; it is a bare pointer, not
-// a box, so a value stored inside a `with arena` does not dangle after the block.
-type StmtRecord = Map[Stmt, Option[RawStmt]]
+// The record of the tokens one connection made. A token not in `raws` is a token this
+// connection did not make. Its value is None once the statement is finalized; it is a bare
+// pointer, not a box, so a value stored inside a `with arena` does not dangle after the
+// block. `empty` holds the live tokens of SQL with no statement in it, which sqlite prepares
+// as no statement at all. Both are shared cells (§3.6), so every copy of the record sees
+// each change.
+type StmtRecord {
+    raws: Map[Stmt, Option[RawStmt]]
+    empty: Set[Stmt]
+}
+
+const SQLITE_RANGE = 25
 
 fn check_open(closed: List[Bool]) -> Result[(), DBError] {
     if !closed.is_empty() {
@@ -307,60 +322,85 @@ fn check_open(closed: List[Bool]) -> Result[(), DBError] {
 }
 
 fn stmt_known(stmts: StmtRecord, s: Stmt) -> Result[Option[RawStmt], DBError] {
-    match stmts.get(s) {
+    match stmts.raws.get(s) {
         Some(raw) => Ok(raw)
         None => Err(DBError.ExecError("statement belongs to another connection"))
     }
 }
 
-// The closed check comes first: the exit of a connection finalizes every statement, and a
-// closed connection gives its own Err even for a token another connection made (§4.7.2).
-fn stmt_live(stmts: StmtRecord, closed: List[Bool], s: Stmt) -> Result[RawStmt, DBError] {
+// None is a live Stmt of SQL with no statement in it. The closed check comes first: the exit
+// of a connection finalizes every statement, and a closed connection gives its own Err even
+// for a token another connection made (§4.7.2).
+fn stmt_live(stmts: StmtRecord, closed: List[Bool], s: Stmt) -> Result[Option[RawStmt], DBError] {
     check_open(closed)?
     match stmt_known(stmts, s)? {
-        Some(raw) => Ok(raw)
-        None => Err(DBError.ExecError("statement is finalized"))
+        Some(raw) => Ok(Some(raw))
+        None => {
+            if stmts.empty.contains(s) { return Ok(None) }
+            Err(DBError.ExecError("statement is finalized"))
+        }
     }
 }
 
 // The column reads return no Result, so a Stmt that fails a check is a panic, not a made-up
 // value.
-fn stmt_live_for_column(stmts: StmtRecord, closed: List[Bool], s: Stmt) -> RawStmt {
+fn stmt_live_for_column(stmts: StmtRecord, closed: List[Bool], s: Stmt) -> Option[RawStmt] {
     match stmt_live(stmts, closed, s) {
         Ok(raw) => raw
         Err(e) => panic("cannot read a column: {e}")
     }
 }
 
+// The shim and stmt_bind_rc refuse an index with SQLITE_RANGE and set no message on the
+// database, so the message comes from the code. It is the text sqlite gives for that code.
 fn stmt_rc(db: Db, rc: Int) -> Result[(), DBError] {
+    if rc == SQLITE_RANGE {
+        return Err(DBError.ExecError("column index out of range"))
+    }
     if rc != 0 {
         return Err(DBError.ExecError(errmsg(db)))
     }
     Ok(())
 }
 
-fn stmt_prepare(db: Db, mut stmts: StmtRecord, closed: List[Bool], sql: Template[DB]) -> Result[Stmt, DBError] ! FS.Read, FS.Write, FS.Delete, State {
+fn stmt_prepare(db: Db, stmts: StmtRecord, closed: List[Bool], sql: Template[DB]) -> Result[Stmt, DBError] ! FS.Read, FS.Write, FS.Delete, State {
     check_open(closed)?
     let raw = prepare_and_bind(db, sql)?
     let s = Stmt.new()
-    stmts.insert(s, raw)
+    let mut raws = stmts.raws
+    raws.insert(s, raw)
+    if raw.is_none() {
+        let mut empty = stmts.empty
+        empty.insert(s)
+    }
     Ok(s)
 }
 
 fn stmt_step(db: Db, stmts: StmtRecord, closed: List[Bool], s: Stmt) -> Result[Int, DBError] ! FS.Read, FS.Write, FS.Delete, Time.Read, Time.Sleep, Rand {
-    let rc = c_step(stmt_live(stmts, closed, s)?)
+    let rc = step_opt(stmt_live(stmts, closed, s)?)
     if rc != STEP_DONE && rc != STEP_ROW {
         stmt_rc(db, rc)?
     }
     Ok(rc)
 }
 
+// A Stmt of SQL with no statement in it has no parameter.
+fn stmt_bind_rc(raw: Option[RawStmt], bind: fn(RawStmt) -> Int) -> Int {
+    match raw {
+        Some(r) => bind(r)
+        None => SQLITE_RANGE
+    }
+}
+
 // A finalized token stays in the record, so a second finalize does nothing and gives Ok, as
 // does the finalize of a Stmt that the exit of the connection already finalized.
-fn stmt_finalize(db: Db, mut stmts: StmtRecord, s: Stmt) -> Result[(), DBError] ! FS.Read, FS.Write, FS.Delete {
+fn stmt_finalize(db: Db, stmts: StmtRecord, s: Stmt) -> Result[(), DBError] ! FS.Read, FS.Write, FS.Delete {
+    let mut empty = stmts.empty
+    empty.remove(s)
     match stmt_known(stmts, s)? {
         Some(raw) => {
-            stmts.insert(s, None)
+            let mut raws = stmts.raws
+            raws.insert(s, None)
             stmt_rc(db, c_finalize(raw))
         }
         None => Ok(())
@@ -403,21 +443,29 @@ fn handler_for(db: Db, stmts: StmtRecord, closed: List[Bool]) -> Handler[DB ! (F
         }
         fn bind_int(s: Stmt, idx: Int, val: Int) -> Result[(), DBError] {
             let raw = stmt_live(stmts, closed, s)?
-            stmt_rc(db, c_bind_int(raw, idx, val))
+            stmt_rc(db, stmt_bind_rc(raw, fn(r) { c_bind_int(r, idx, val) }))
         }
         fn bind_text(s: Stmt, idx: Int, val: Str) -> Result[(), DBError] {
             let raw = stmt_live(stmts, closed, s)?
-            stmt_rc(db, bind_text_raw(raw, idx, val))
+            stmt_rc(db, stmt_bind_rc(raw, fn(r) { bind_text_raw(r, idx, val) }))
         }
         fn column_int(s: Stmt, idx: Int) -> Int {
-            c_column_int(stmt_live_for_column(stmts, closed, s), idx)
+            match stmt_live_for_column(stmts, closed, s) {
+                Some(raw) => c_column_int(raw, idx)
+                None => 0
+            }
         }
         fn column_text(s: Stmt, idx: Int) -> Str {
-            column_text_raw(stmt_live_for_column(stmts, closed, s), idx)
+            match stmt_live_for_column(stmts, closed, s) {
+                Some(raw) => column_text_raw(raw, idx)
+                None => ""
+            }
         }
         fn reset(s: Stmt) -> Result[(), DBError] {
-            let raw = stmt_live(stmts, closed, s)?
-            stmt_rc(db, c_reset(raw))
+            match stmt_live(stmts, closed, s)? {
+                Some(raw) => stmt_rc(db, c_reset(raw))
+                None => Ok(())
+            }
         }
         fn finalize(s: Stmt) -> Result[(), DBError] {
             stmt_finalize(db, stmts, s)
@@ -451,21 +499,21 @@ impl BlockHandler for Connection {
     }
 
     // The sweep runs before the close, because a statement left open keeps the closed
-    // database alive with its locks (sections/04_effects.md §4.7.2). A second exit finds
+    // database alive with its locks (the Blink spec, §4.7.2). A second exit finds
     // every statement finalized and the connection closed, so it does nothing.
     fn exit(self, _ok: Bool) ! FS.Read, FS.Write, FS.Delete {
         if !self.closed.is_empty() { return }
-        // Map is a shared cell (§3.6): this is a second name for the map the handler writes,
-        // not a copy. A clone would find no statement.
-        let mut stmts = self.stmts
+            // The fields are shared cells (§3.6): these are second names for what the handler
+        // writes, not copies. A clone would find no statement.
+        let mut raws = self.stmts.raws
         let mut open: List[Stmt] = []
-        for (s, raw) in stmts {
+        for (s, raw) in raws {
             if raw.is_some() { open.push(s) }
         }
         for s in open {
-            match stmts.get(s) {
+            match raws.get(s) {
                 Some(Some(raw)) => {
-                    stmts.insert(s, None)
+                    raws.insert(s, None)
                     c_finalize(raw)
                 }
                 _ => {}
@@ -480,7 +528,7 @@ impl BlockHandler for Connection {
 /// Open the SQLite database at `path`, or report `ConnectionError` when it cannot be opened.
 pub fn connect(path: Str) -> Result[Connection, DBError] ! FS.Read, FS.Write, FS.Delete {
     match open_db(path) {
-        Some(db) => Ok(Connection { db: db, stmts: Map.new(), closed: List.new() })
+        Some(db) => Ok(Connection { db: db, stmts: StmtRecord { raws: Map.new(), empty: Set.new() }, closed: List.new() })
         None => Err(DBError.ConnectionError("cannot open database at {path}"))
     }
 }

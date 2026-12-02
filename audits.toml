@@ -4,10 +4,10 @@
 claim = "The path is a scoped C copy that lives for the call. The shim closes the handle that a failed sqlite3_open hands back and returns NULL, which reads as None, so no handle of a failed open reaches Blink."
 
 [SQLITE-HANDLE]
-claim = "Every Db and RawStmt passed here is live: the handler checks the closed flag of its Connection before it touches the Db, and takes a RawStmt only from the record of that Connection, where finalize replaces it with None before the C finalize runs. The exit of a Connection finalizes each statement and closes the Db once. Integers cross as int64_t."
+claim = "Every Db and RawStmt passed here is live: the handler checks the closed flag of its Connection before it touches the Db (finalize needs no check: the exit sets every entry of the record to None before it closes the Db), and takes a RawStmt only from the record of that Connection, where finalize replaces it with None before the C finalize runs. The exit of a Connection finalizes each statement and closes the Db once. Integers cross as int64_t, and the shim refuses an index outside the C int range."
 
 [SQLITE-TEXT-IN]
 claim = "The text is a scoped C copy that lives for the call. sqlite3_exec and sqlite3_prepare_v2 read it during the call only, and bind_text passes SQLITE_TRANSIENT so sqlite keeps its own copy. The Db or RawStmt passed is live, as for SQLITE-HANDLE."
 
 [SQLITE-TEXT-OUT]
-claim = "The returned char* belongs to sqlite and lives until the next call on the same handle. The caller copies it into a Str with to_str() at once, and reads NULL as the empty Str. The handle passed is live, as for SQLITE-HANDLE."
+claim = "The returned char* belongs to sqlite and lives until the next step, reset or finalize of the statement (a column name until finalize), or for errmsg until the next call on the Db. The caller copies it into a Str with to_str() at once, with no UTF-8 check, and reads NULL as the empty Str. The handle passed is live, as for SQLITE-HANDLE."

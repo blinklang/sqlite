@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <stddef.h>
 
 #include "sqlite_shim.h"
@@ -45,17 +46,26 @@ int64_t sqlite_shim_last_insert_rowid(sqlite3* db) {
     return (int64_t)sqlite3_last_insert_rowid(db);
 }
 
+/* A Blink Int index past the C int range is out of range. A cast would wrap it to a small
+ * index and bind or read the wrong column. */
+static int shim_index_fits(int64_t idx) {
+    return idx >= INT_MIN && idx <= INT_MAX;
+}
+
 int64_t sqlite_shim_bind_int(sqlite3_stmt* s, int64_t idx, int64_t val) {
+    if (!shim_index_fits(idx)) return SQLITE_RANGE;
     return (int64_t)sqlite3_bind_int64(s, (int)idx, (sqlite3_int64)val);
 }
 
 int64_t sqlite_shim_bind_double(sqlite3_stmt* s, int64_t idx, double val) {
+    if (!shim_index_fits(idx)) return SQLITE_RANGE;
     return (int64_t)sqlite3_bind_double(s, (int)idx, val);
 }
 
 /* SQLITE_TRANSIENT: sqlite copies the text, because the Blink caller frees its C copy when
  * its ffi.scope exits, before the statement runs. */
 int64_t sqlite_shim_bind_text(sqlite3_stmt* s, int64_t idx, const char* val) {
+    if (!shim_index_fits(idx)) return SQLITE_RANGE;
     return (int64_t)sqlite3_bind_text(s, (int)idx, val, -1, SQLITE_TRANSIENT);
 }
 
@@ -76,15 +86,18 @@ int64_t sqlite_shim_column_count(sqlite3_stmt* s) {
 }
 
 int64_t sqlite_shim_column_int(sqlite3_stmt* s, int64_t col) {
+    if (!shim_index_fits(col)) return 0;
     return (int64_t)sqlite3_column_int64(s, (int)col);
 }
 
 /* NULL for an SQL NULL; the Blink side reads it as "". The text lives until the next step,
  * reset or finalize, and the Blink side copies it at once. */
 const char* sqlite_shim_column_text(sqlite3_stmt* s, int64_t col) {
+    if (!shim_index_fits(col)) return NULL;
     return (const char*)sqlite3_column_text(s, (int)col);
 }
 
 const char* sqlite_shim_column_name(sqlite3_stmt* s, int64_t col) {
+    if (!shim_index_fits(col)) return NULL;
     return sqlite3_column_name(s, (int)col);
 }
