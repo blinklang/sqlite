@@ -7,7 +7,7 @@
 import std.db
 import std.db_error.{DBError}
 import std.db_row.{Row}
-import std.db_stmt.{Stmt, STEP_ROW, STEP_DONE}
+import std.db.{Stmt, STEP_ROW, STEP_DONE}
 import sqlite
 
 fn is_owner_err[T](r: Result[T, DBError]) -> Bool {
